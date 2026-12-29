@@ -1,0 +1,952 @@
+#include "SilentAim.hpp"
+#include "TargetHighlight.hpp"
+#include <Core/Lifecycle.hpp>
+#include <cmath>
+#include <vector>
+#include <thread>
+#include <array>
+#include <cfloat>
+#include <random>
+#include <mutex>
+#include <iostream>
+#include <fstream>
+#include <sstream>
+#include <Includes/CustomWidgets/Notify.hpp>
+#include "cam.hpp"
+
+#define SKEL_Pelvis 0x2e28
+#define SKEL_L_Thigh 0xe39f
+#define SKEL_L_Calf 0xf9bb
+#define SKEL_L_Foot 0x3779
+#define SKEL_R_Thigh 0xca72
+#define SKEL_R_Calf 0x9000
+#define SKEL_R_Foot 0xcc4d
+#define SKEL_Spine1 0x60f0
+#define SKEL_Spine2 0x60f1
+#define SKEL_Spine3 0x60f2
+#define SKEL_L_UpperArm 0xb1c5
+#define SKEL_L_Forearm 0xeeeb
+#define SKEL_L_Hand 0x49d9
+#define SKEL_R_UpperArm 0x9d4d
+#define SKEL_R_Forearm 0x6e5c
+#define SKEL_R_Hand 0xdead
+#define SKEL_Neck_1 0x9995
+#define SKEL_Head 0x796e
+
+bool Core::Features::cSilentAim::HasVisualTarget = false;
+D3DXVECTOR2 Core::Features::cSilentAim::VisualTargetScreenPos = { 0.0f, 0.0f };
+std::mutex Core::Features::cSilentAim::VisualTargetMutex;
+bool Core::Features::cSilentAim::HookedCamera = false;
+
+namespace
+{
+	// b3889: HandleBullet = 0x103231A, first instruction is F3 41 0F 10 19.
+	constexpr uintptr_t kHandleBulletRvaFallback = 0x103231A;
+
+	const uint8_t kHandleBulletStolen[5] = { 0xF3, 0x41, 0x0F, 0x10, 0x19 };
+
+	inline bool IsSanePtr(uintptr_t p) { return p > 0x10000 && p < 0x7FFFFFFFFFFFULL; }
+
+	uintptr_t g_HandleBulletAddr = 0;
+	uintptr_t g_SilentCaveAddr = 0;
+	uintptr_t g_SilentCaveModBase = 0;
+	bool g_SilentInstalled = false;
+
+	inline static uintptr_t g_IsPlayerFreeAimingAtEntityFuncAddr = 0;
+	inline static uintptr_t g_IsPlayerFreeAimingAtEntityShellcodeAddr = 0;
+	inline static std::vector<uint8_t> g_OriginalIsPlayerFreeAimingAtEntityBytes;
+	inline static bool g_IsPlayerFreeAimingAtEntityHooked = false;
+
+	void SilentDiagLog(const std::string& s)
+	{
+		static auto last = std::chrono::steady_clock::time_point{};
+		const auto now = std::chrono::steady_clock::now();
+		if (now - last < std::chrono::milliseconds(300))
+			return;
+		last = now;
+		std::ofstream f("wizard_silent.txt", std::ios::app);
+		if (f)
+			f << s << "\n";
+	}
+
+	bool BytesMatch(uintptr_t addr, const uint8_t* expected, size_t size)
+	{
+		const auto got = Mem.ReadBytes(addr, size);
+		if (got.size() != size)
+			return false;
+		for (size_t i = 0; i < size; i++)
+			if (got[i] != expected[i])
+				return false;
+		return true;
+	}
+}
+
+bool Core::Features::cSilentAim::ResolveHandleBullet(uintptr_t& out)
+{
+	if (g_SilentInstalled && g_HandleBulletAddr && BytesMatch(g_HandleBulletAddr, kHandleBulletStolen, 5))
+	{
+		out = g_HandleBulletAddr;
+		return true;
+	}
+
+	uintptr_t addr = g_Offsets.m_HandleBullet;
+
+	// Signature first, then the dumped RVA. The signature is the only thing that
+	// survives a revision bump, so never trust a stored value blindly.
+	if (!addr || !BytesMatch(addr, kHandleBulletStolen, 5))
+	{
+		const uintptr_t sig = Mem.FindSignature({
+			0xF3, 0x41, 0x0F, 0x10, 0x19,
+			0xF3, 0x41, 0x0F, 0x10, 0x41, 0x04,
+			0xF3, 0x41, 0x0F, 0x10, 0x51, 0x08 });
+
+		if (sig && BytesMatch(sig, kHandleBulletStolen, 5))
+			addr = sig;
+		else if (Mem.ModBase && BytesMatch(Mem.ModBase + kHandleBulletRvaFallback, kHandleBulletStolen, 5))
+			addr = Mem.ModBase + kHandleBulletRvaFallback;
+		else
+			addr = 0;
+	}
+
+	if (!addr)
+	{
+		SilentDiagLog("resolve: HandleBullet not found (sig + rva both failed)");
+		return false;
+	}
+
+	g_HandleBulletAddr = addr;
+	g_Offsets.m_HandleBullet = addr;
+	out = addr;
+	return true;
+}
+
+bool Core::Features::cSilentAim::UpdateSilentCoords(const D3DXVECTOR3& end)
+{
+	if (!g_SilentCaveAddr)
+		return false;
+
+	// immediates live at cave + 3 / + 11 / + 19
+	return Mem.Write<float>(g_SilentCaveAddr + 3, end.x) &&
+		Mem.Write<float>(g_SilentCaveAddr + 11, end.y) &&
+		Mem.Write<float>(g_SilentCaveAddr + 19, end.z);
+}
+
+bool Core::Features::cSilentAim::InstallSilent(uintptr_t handle, const D3DXVECTOR3& end)
+{
+	if (!handle || !Mem.ModBase)
+		return false;
+
+	if (!g_SilentCaveAddr || g_SilentCaveModBase != Mem.ModBase)
+	{
+		if (g_SilentCaveAddr)
+			Mem.FreeCave(g_SilentCaveAddr);
+
+		g_SilentCaveAddr = Mem.CreateCodeCaveNearby(handle, 64);
+		g_SilentCaveModBase = Mem.ModBase;
+
+		if (!g_SilentCaveAddr)
+		{
+			SilentDiagLog("install: code cave allocation failed");
+			return false;
+		}
+	}
+
+	const uintptr_t cave = g_SilentCaveAddr;
+
+	// jmp rel32 from handle -> cave, and back from cave -> handle + 5.
+	// Returning to handle itself would re-enter the patch forever.
+	const int64_t to_cave = (int64_t)cave - (int64_t)(handle + 5);
+	const int64_t to_back = (int64_t)(handle + 5) - (int64_t)(cave + 33);
+
+	if (to_cave > 0x7FFFFFFF || to_cave < -0x7FFFFFFF ||
+		to_back > 0x7FFFFFFF || to_back < -0x7FFFFFFF)
+	{
+		SilentDiagLog("install: rel32 out of range");
+		return false;
+	}
+
+	std::array<uint8_t, 33> code = {
+		// mov dword ptr [r9], x
+		0x41, 0xC7, 0x01, 0, 0, 0, 0,
+		// mov dword ptr [r9+4], y
+		0x41, 0xC7, 0x41, 0x04, 0, 0, 0, 0,
+		// mov dword ptr [r9+8], z
+		0x41, 0xC7, 0x41, 0x08, 0, 0, 0, 0,
+		// stolen instruction, replayed here because it gets overwritten
+		kHandleBulletStolen[0], kHandleBulletStolen[1], kHandleBulletStolen[2],
+		kHandleBulletStolen[3], kHandleBulletStolen[4],
+		// jmp back to handle + 5
+		0xE9, 0, 0, 0, 0
+	};
+
+	const int32_t back32 = (int32_t)to_back;
+	memcpy(&code[29], &back32, 4);
+
+	if (!Mem.WriteBytes(cave, std::vector<uint8_t>(code.begin(), code.end())))
+	{
+		SilentDiagLog("install: cave write failed");
+		return false;
+	}
+
+	UpdateSilentCoords(end);
+	FlushInstructionCache(Mem.ProcHandle, (LPCVOID)cave, code.size());
+
+	// stage everything before redirecting the game thread
+	std::array<uint8_t, 5> jmp = { 0xE9, 0, 0, 0, 0 };
+	const int32_t cave32 = (int32_t)to_cave;
+	memcpy(&jmp[1], &cave32, 4);
+
+	if (!Mem.WriteBytes(handle, std::vector<uint8_t>(jmp.begin(), jmp.end())))
+	{
+		SilentDiagLog("install: jmp write failed");
+		return false;
+	}
+
+	FlushInstructionCache(Mem.ProcHandle, (LPCVOID)handle, jmp.size());
+	g_SilentInstalled = true;
+
+	std::ostringstream os;
+	os << "install ok: handle=0x" << std::hex << handle << " cave=0x" << cave;
+	SilentDiagLog(os.str());
+	return true;
+}
+
+void Core::Features::cSilentAim::RestoreSilent()
+{
+	if (!g_HandleBulletAddr || !Mem.ModBase)
+		return;
+
+	if (g_SilentInstalled)
+	{
+		Mem.WriteBytes(g_HandleBulletAddr, ReWriteTable);
+		FlushInstructionCache(Mem.ProcHandle, (LPCVOID)g_HandleBulletAddr, ReWriteTable.size());
+		g_SilentInstalled = false;
+	}
+
+	aim_target = {};
+}
+
+static void CreateIsPlayerFreeAimingAtEntityHook()
+{
+	if (g_IsPlayerFreeAimingAtEntityShellcodeAddr)
+		return;
+
+	std::vector<uint8_t> shellcode = { 0xB0, 0x01, 0xC3 };
+
+	uintptr_t shellcodeAddr = Mem.CreateCodeCave(shellcode.size());
+	if (!shellcodeAddr)
+		return;
+
+	if (Mem.WriteBytes(shellcodeAddr, shellcode))
+		g_IsPlayerFreeAimingAtEntityShellcodeAddr = shellcodeAddr;
+}
+
+static bool InitializeIsPlayerFreeAimingAtEntityHook()
+{
+	if (g_IsPlayerFreeAimingAtEntityHooked) return true;
+
+	const char* sigs[] = {
+		"48 89 5C 24 ? 48 89 6C 24 ? 48 89 74 24 ? 48 8D 64 24 ? 48 89 3C 24 48 83 EC ? 48 8D",
+		"48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 E9 ? ? ? ? E8 ? ? ? ? E9 ? ? ? ? 90 E8",
+		"48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 8D 64 24 F8 48 89 3C 24 48 83 EC 20 48 8D 64 24",
+		"48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 8B EA BF"
+	};
+
+	for (const char* s : sigs)
+	{
+		g_IsPlayerFreeAimingAtEntityFuncAddr = Mem.FindSignatureStr(xorstr(s));
+		if (g_IsPlayerFreeAimingAtEntityFuncAddr)
+			break;
+	}
+
+	if (!g_IsPlayerFreeAimingAtEntityFuncAddr)
+		return false;
+
+	g_OriginalIsPlayerFreeAimingAtEntityBytes = Mem.ReadBytes(g_IsPlayerFreeAimingAtEntityFuncAddr, 32);
+
+	CreateIsPlayerFreeAimingAtEntityHook();
+	if (!g_IsPlayerFreeAimingAtEntityShellcodeAddr)
+		return false;
+
+	if (!Mem.HookJMP(g_IsPlayerFreeAimingAtEntityFuncAddr, g_IsPlayerFreeAimingAtEntityShellcodeAddr))
+		return false;
+
+	FlushInstructionCache(GetCurrentProcess(), (LPCVOID)g_IsPlayerFreeAimingAtEntityFuncAddr, 16);
+	g_IsPlayerFreeAimingAtEntityHooked = true;
+	return true;
+}
+
+static void UnhookIsPlayerFreeAimingAtEntity()
+{
+	if (!g_IsPlayerFreeAimingAtEntityHooked || !g_IsPlayerFreeAimingAtEntityFuncAddr) return;
+
+	if (Mem.WriteBytes(g_IsPlayerFreeAimingAtEntityFuncAddr, g_OriginalIsPlayerFreeAimingAtEntityBytes))
+	{
+		FlushInstructionCache(GetCurrentProcess(), (LPCVOID)g_IsPlayerFreeAimingAtEntityFuncAddr,
+			g_OriginalIsPlayerFreeAimingAtEntityBytes.size());
+		g_IsPlayerFreeAimingAtEntityHooked = false;
+	}
+}
+
+void Core::Features::cSilentAim::CreateGetFinalRenderedCamRotHook()
+{
+	if (g_GetFinalRenderedCamRotShellcodeAddr) return;
+
+	uintptr_t shellcodeAddr = Mem.CreateCodeCave(512);
+	if (!shellcodeAddr) return;
+
+	uintptr_t coordsAddr = shellcodeAddr + 256;
+	uintptr_t counterAddr = shellcodeAddr + 500;
+
+	std::vector<uint8_t> shellcode = {
+		0xFF, 0x05, 0x00, 0x00, 0x00, 0x00,
+		0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00,
+		0x0F, 0x10, 0x00,
+		0xC3
+	};
+
+	int32_t counterOffset = static_cast<int32_t>(counterAddr - (shellcodeAddr + 6));
+	memcpy(shellcode.data() + 2, &counterOffset, sizeof(counterOffset));
+
+	int32_t coordsOffset = static_cast<int32_t>(coordsAddr - (shellcodeAddr + 13));
+	memcpy(shellcode.data() + 9, &coordsOffset, sizeof(coordsOffset));
+
+	if (Mem.WriteBytes(shellcodeAddr, shellcode))
+	{
+		Mem.Write<float>(coordsAddr + 0, 0.0f);
+		Mem.Write<float>(coordsAddr + 8, 0.0f);
+		Mem.Write<float>(coordsAddr + 16, 0.0f);
+		Mem.Write<int32_t>(counterAddr, 0);
+		g_GetFinalRenderedCamRotShellcodeAddr = shellcodeAddr;
+	}
+}
+
+void Core::Features::cSilentAim::CreateGetGameplayCamRotHook()
+{
+	if (g_GetGameplayCamRotShellcodeAddr) return;
+
+	uintptr_t shellcodeAddr = Mem.CreateCodeCave(512);
+	if (!shellcodeAddr) return;
+
+	uintptr_t coordsAddr = shellcodeAddr + 256;
+	uintptr_t counterAddr = shellcodeAddr + 500;
+
+	std::vector<uint8_t> shellcode = {
+		0xFF, 0x05, 0x00, 0x00, 0x00, 0x00,
+		0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00,
+		0x0F, 0x10, 0x00,
+		0xC3
+	};
+
+	int32_t counterOffset = static_cast<int32_t>(counterAddr - (shellcodeAddr + 6));
+	memcpy(shellcode.data() + 2, &counterOffset, sizeof(counterOffset));
+
+	int32_t coordsOffset = static_cast<int32_t>(coordsAddr - (shellcodeAddr + 13));
+	memcpy(shellcode.data() + 9, &coordsOffset, sizeof(coordsOffset));
+
+	if (Mem.WriteBytes(shellcodeAddr, shellcode))
+	{
+		Mem.Write<float>(coordsAddr + 0, 0.0f);
+		Mem.Write<float>(coordsAddr + 8, 0.0f);
+		Mem.Write<float>(coordsAddr + 16, 0.0f);
+		Mem.Write<int32_t>(counterAddr, 0);
+		g_GetGameplayCamRotShellcodeAddr = shellcodeAddr;
+	}
+}
+
+bool Core::Features::cSilentAim::InitalizeGetFinalRenderedCamRotHook()
+{
+	if (g_GetFinalRenderedCamRotHooked) return true;
+
+	g_GetFinalRenderedCamRotFuncAddr = Mem.FindSignatureStr(xorstr(
+		"48 89 5C 24 ? 57 48 83 EC ? 8B DA 48 8B F9 E8 ? ? ? ? 48 8D 4C 24 ? 44 8B C3"));
+	if (!g_GetFinalRenderedCamRotFuncAddr) return false;
+
+	g_OriginalGetFinalRenderedCamRotBytes = Mem.ReadBytes(g_GetFinalRenderedCamRotFuncAddr, 16);
+
+	CreateGetFinalRenderedCamRotHook();
+	if (!g_GetFinalRenderedCamRotShellcodeAddr) return false;
+
+	if (!Mem.HookJMP(g_GetFinalRenderedCamRotFuncAddr, g_GetFinalRenderedCamRotShellcodeAddr)) return false;
+
+	FlushInstructionCache(GetCurrentProcess(), (LPCVOID)g_GetFinalRenderedCamRotFuncAddr, 16);
+	g_GetFinalRenderedCamRotHooked = true;
+	return true;
+}
+
+bool Core::Features::cSilentAim::InitalizeGetGameplayCamRotHook()
+{
+	if (g_GetGameplayCamRotHooked) return true;
+
+	g_GetGameplayCamRotFuncAddr = Mem.FindSignatureStr(xorstr(
+		"48 89 5C 24 08 57 48 83 EC 30 8B DA 48 8B F9 E8 ?? ?? ?? ?? 48 8D 4C 24 20 48"));
+	if (!g_GetGameplayCamRotFuncAddr) return false;
+
+	g_OriginalGetGameplayCamRotBytes = Mem.ReadBytes(g_GetGameplayCamRotFuncAddr, 16);
+
+	CreateGetGameplayCamRotHook();
+	if (!g_GetGameplayCamRotShellcodeAddr) return false;
+
+	if (!Mem.HookJMP(g_GetGameplayCamRotFuncAddr, g_GetGameplayCamRotShellcodeAddr)) return false;
+
+	FlushInstructionCache(GetCurrentProcess(), (LPCVOID)g_GetGameplayCamRotFuncAddr, 16);
+	g_GetGameplayCamRotHooked = true;
+	return true;
+}
+
+bool Core::Features::cSilentAim::setfinalcamrot(float x, float y, float z)
+{
+	if (!g_GetFinalRenderedCamRotShellcodeAddr) return false;
+	uintptr_t addr = g_GetFinalRenderedCamRotShellcodeAddr + 256;
+	Mem.Write<float>(addr + 0, x);
+	Mem.Write<float>(addr + 8, y);
+	Mem.Write<float>(addr + 16, z);
+	return true;
+}
+
+bool Core::Features::cSilentAim::setgameplaycamrot(float x, float y, float z)
+{
+	if (!g_GetGameplayCamRotShellcodeAddr) return false;
+	uintptr_t addr = g_GetGameplayCamRotShellcodeAddr + 256;
+	Mem.Write<float>(addr + 0, x);
+	Mem.Write<float>(addr + 8, y);
+	Mem.Write<float>(addr + 16, z);
+	return true;
+}
+
+void Core::Features::cSilentAim::UnhookGetFinalRenderedCamRot()
+{
+	if (g_GetFinalRenderedCamRotHooked && g_GetFinalRenderedCamRotFuncAddr && !g_OriginalGetFinalRenderedCamRotBytes.empty())
+	{
+		Mem.WriteBytes(g_GetFinalRenderedCamRotFuncAddr, g_OriginalGetFinalRenderedCamRotBytes);
+		FlushInstructionCache(GetCurrentProcess(), (LPCVOID)g_GetFinalRenderedCamRotFuncAddr, 16);
+		g_GetFinalRenderedCamRotHooked = false;
+	}
+}
+
+void Core::Features::cSilentAim::UnhookGetGameplayCamRot()
+{
+	if (g_GetGameplayCamRotHooked && g_GetGameplayCamRotFuncAddr && !g_OriginalGetGameplayCamRotBytes.empty())
+	{
+		Mem.WriteBytes(g_GetGameplayCamRotFuncAddr, g_OriginalGetGameplayCamRotBytes);
+		FlushInstructionCache(GetCurrentProcess(), (LPCVOID)g_GetGameplayCamRotFuncAddr, 16);
+		g_GetGameplayCamRotHooked = false;
+	}
+}
+
+void Core::Features::cSilentAim::UnhookAllCamRot()
+{
+	UnhookGetFinalRenderedCamRot();
+	UnhookGetGameplayCamRot();
+}
+
+void Core::Features::cSilentAim::ResetProcessState()
+{
+	if (Mem.IsProcessAlive())
+	{
+		try
+		{
+			if (g_SilentInstalled && g_HandleBulletAddr && !ReWriteTable.empty())
+			{
+				Mem.WriteBytes(g_HandleBulletAddr, ReWriteTable);
+				FlushInstructionCache(Mem.ProcHandle, (LPCVOID)g_HandleBulletAddr, ReWriteTable.size());
+			}
+			g_SilentInstalled = false;
+
+			UnhookAllCamRot();
+			UnhookIsPlayerFreeAimingAtEntity();
+
+			if (!g_GetFinalRenderedCamRotHooked && g_GetFinalRenderedCamRotShellcodeAddr)
+				Mem.FreeCave(g_GetFinalRenderedCamRotShellcodeAddr);
+
+			if (!g_GetGameplayCamRotHooked && g_GetGameplayCamRotShellcodeAddr)
+				Mem.FreeCave(g_GetGameplayCamRotShellcodeAddr);
+
+			if (!g_IsPlayerFreeAimingAtEntityHooked && g_IsPlayerFreeAimingAtEntityShellcodeAddr)
+				Mem.FreeCave(g_IsPlayerFreeAimingAtEntityShellcodeAddr);
+		}
+		catch (...)
+		{
+		}
+	}
+
+	if (g_SilentCaveAddr && Mem.IsProcessAlive())
+		Mem.FreeCave(g_SilentCaveAddr);
+
+	g_SilentCaveAddr = 0;
+	g_SilentCaveModBase = 0;
+	g_HandleBulletAddr = 0;
+
+	HookedCamera = false;
+
+	g_GetFinalRenderedCamRotFuncAddr = 0;
+	g_GetFinalRenderedCamRotShellcodeAddr = 0;
+	g_OriginalGetFinalRenderedCamRotBytes.clear();
+	g_GetFinalRenderedCamRotHooked = false;
+
+	g_GetGameplayCamRotFuncAddr = 0;
+	g_GetGameplayCamRotShellcodeAddr = 0;
+	g_OriginalGetGameplayCamRotBytes.clear();
+	g_GetGameplayCamRotHooked = false;
+
+	g_IsPlayerFreeAimingAtEntityFuncAddr = 0;
+	g_IsPlayerFreeAimingAtEntityShellcodeAddr = 0;
+	g_OriginalIsPlayerFreeAimingAtEntityBytes.clear();
+	g_IsPlayerFreeAimingAtEntityHooked = false;
+
+	ClearVisualTarget();
+}
+
+D3DXVECTOR3 Core::Features::cSilentAim::CalcRotation(D3DXVECTOR3 src, D3DXVECTOR3 dst)
+{
+	D3DXVECTOR3 d = dst - src;
+	float distXY = sqrtf(d.x * d.x + d.y * d.y);
+
+	D3DXVECTOR3 rot;
+	rot.x = atan2f(d.z, distXY) * 57.295779513f;
+	rot.z = -atan2f(d.x, d.y) * 57.295779513f;
+	rot.y = 0.f;
+
+	if (rot.x > 89.f)  rot.x = 89.f;
+	if (rot.x < -89.f) rot.x = -89.f;
+
+	if (rot.z > 180.f)  rot.z -= 360.f;
+	if (rot.z < -180.f) rot.z += 360.f;
+
+	return rot;
+}
+
+void Core::Features::cSilentAim::SpoofCamera(bool enable)
+{
+	static std::mutex cameraMutex;
+	std::lock_guard<std::mutex> lock(cameraMutex);
+
+	if (enable)
+	{
+		if (!HookedCamera)
+		{
+			try
+			{
+				InitalizeGetFinalRenderedCamRotHook();
+				InitalizeGetGameplayCamRotHook();
+				HookedCamera = true;
+			}
+			catch (...)
+			{
+				HookedCamera = false;
+			}
+		}
+	}
+	else
+	{
+		if (HookedCamera)
+		{
+			try
+			{
+				UnhookGetFinalRenderedCamRot();
+				UnhookGetGameplayCamRot();
+				HookedCamera = false;
+			}
+			catch (...)
+			{
+				HookedCamera = false;
+			}
+		}
+	}
+}
+
+void Core::Features::cSilentAim::SetVisualTarget(const D3DXVECTOR2& screenPos)
+{
+	std::lock_guard<std::mutex> lock(VisualTargetMutex);
+	VisualTargetScreenPos = screenPos;
+	HasVisualTarget = true;
+}
+
+void Core::Features::cSilentAim::ClearVisualTarget()
+{
+	std::lock_guard<std::mutex> lock(VisualTargetMutex);
+	VisualTargetScreenPos = D3DXVECTOR2(0, 0);
+	HasVisualTarget = false;
+}
+
+bool Core::Features::cSilentAim::GetVisualTarget(D3DXVECTOR2& screenPos)
+{
+	std::lock_guard<std::mutex> lock(VisualTargetMutex);
+	if (!HasVisualTarget) return false;
+	screenPos = VisualTargetScreenPos;
+	return true;
+}
+
+bool IsSilentAimActive()
+{
+	auto* cfg = g_Config.SilentAim;
+	HWND ActiveWindow = GetForegroundWindow();
+	if (g_MenuInfo.IsOpen || ActiveWindow != g_Variables.g_hGameWindow)
+	{
+		cfg->KeyBindToggled = false;
+		cfg->KeyBindLast = false;
+		return false;
+	}
+
+	if (!cfg->Enabled)
+	{
+		cfg->KeyBindToggled = false;
+		cfg->KeyBindLast = false;
+		return false;
+	}
+
+	// KeyBind == 0 means "always on while enabled"
+	if (cfg->KeyBind == 0)
+		return true;
+
+	if (cfg->KeyBindMode == 1)
+	{
+		const bool down = (GetAsyncKeyState(cfg->KeyBind) & 0x8000) != 0;
+		cfg->KeyBindToggled = down;
+		cfg->KeyBindLast = down;
+		return down;
+	}
+
+	bool down = (GetAsyncKeyState(cfg->KeyBind) & 0x8000) != 0;
+	if (down && !cfg->KeyBindLast)
+	{
+		cfg->KeyBindToggled = !cfg->KeyBindToggled;
+		if (cfg->KeyBindToggled)
+			NotifyManager::Send("SilentAim Enabled", 200.0f);
+		else
+			NotifyManager::Send("SilentAim Disabled", 200.0f);
+	}
+	cfg->KeyBindLast = down;
+	return cfg->KeyBindToggled;
+}
+
+std::vector<uint16_t> GetSelectedBoneGroups(CPed* ped)
+{
+	std::vector<uint16_t> bones;
+	auto* cfg = g_Config.SilentAim;
+
+	if (ped && ped->HasFlag(ePedConfigFlag::InVehicle))
+	{
+		if (cfg->BoneGroup_Head) bones.push_back(SKEL_Head);
+		if (cfg->BoneGroup_Neck) bones.push_back(SKEL_Neck_1);
+		if (cfg->BoneGroup_Chest)
+		{
+			bones.push_back(SKEL_Spine3);
+			bones.push_back(SKEL_Spine2);
+		}
+	}
+	else
+	{
+		if (cfg->BoneGroup_Head) bones.push_back(SKEL_Head);
+		if (cfg->BoneGroup_Neck) bones.push_back(SKEL_Neck_1);
+		if (cfg->BoneGroup_Chest)
+		{
+			bones.push_back(SKEL_Spine3);
+			bones.push_back(SKEL_Spine2);
+			bones.push_back(SKEL_Spine1);
+		}
+		if (cfg->BoneGroup_Arms)
+		{
+			bones.insert(bones.end(), { SKEL_L_UpperArm, SKEL_L_Forearm, SKEL_L_Hand, SKEL_R_UpperArm, SKEL_R_Forearm, SKEL_R_Hand });
+		}
+		if (cfg->BoneGroup_Legs)
+		{
+			bones.insert(bones.end(), { SKEL_L_Thigh, SKEL_L_Calf, SKEL_R_Thigh, SKEL_R_Calf });
+		}
+		if (cfg->BoneGroup_Feet)
+		{
+			bones.insert(bones.end(), { SKEL_L_Foot, SKEL_R_Foot });
+		}
+	}
+
+	if (bones.empty())
+		bones.push_back(SKEL_Head);
+
+	return bones;
+}
+
+static void ApplySilentDefaults()
+{
+	static bool done = false;
+	if (done) return;
+	done = true;
+
+	auto* cfg = g_Config.SilentAim;
+	if (cfg->FOVX <= 0) cfg->FOVX = 50;
+	if (cfg->FOVY <= 0) cfg->FOVY = 50;
+	if (cfg->MaxDistance <= 0) cfg->MaxDistance = 300;
+	if (!cfg->BoneGroup_Head && !cfg->BoneGroup_Neck && !cfg->BoneGroup_Chest &&
+		!cfg->BoneGroup_Arms && !cfg->BoneGroup_Legs && !cfg->BoneGroup_Feet)
+		cfg->BoneGroup_Head = true;
+}
+
+void Core::Features::cSilentAim::ApplySilent(D3DXVECTOR3 EndPos, D3DXVECTOR3 localPos)
+{
+	(void)localPos;
+
+	uintptr_t handle = 0;
+	if (!ResolveHandleBullet(handle))
+		return;
+
+	if (!g_SilentInstalled)
+	{
+		InstallSilent(handle, EndPos);
+		return;
+	}
+
+	UpdateSilentCoords(EndPos);
+}
+
+void Core::Features::cSilentAim::Start(uint64_t worker_epoch)
+{
+	bool silentApplied = false;
+	constexpr auto idle_sleep = std::chrono::milliseconds(24);
+	constexpr auto active_sleep = std::chrono::milliseconds(10);
+
+	ApplySilentDefaults();
+
+	while (Core::ShouldGameThreadRun(worker_epoch))
+	{
+		if (!IsSilentAimActive())
+		{
+			ClearVisualTarget();
+			Core::Features::TargetHighlight::Clear(Core::Features::TargetHighlight::Source::SilentAim);
+
+			if (silentApplied)
+			{
+				SpoofCamera(false);
+				RestoreSilent();
+				silentApplied = false;
+			}
+
+			std::this_thread::sleep_for(idle_sleep);
+			continue;
+		}
+
+		CPed* local = Core::SDK::Pointers::pLocalPlayer;
+		if (!local)
+		{
+			ClearVisualTarget();
+			Core::Features::TargetHighlight::Clear(Core::Features::TargetHighlight::Source::SilentAim);
+
+			if (silentApplied)
+			{
+				RestoreSilent();
+				silentApplied = false;
+			}
+
+			std::this_thread::sleep_for(idle_sleep);
+			continue;
+		}
+
+		float bestDist = FLT_MAX;
+		D3DXVECTOR3 bestPos{};
+		D3DXVECTOR2 bestScreen{};
+		CPed* targetPed = nullptr;
+		bool found = false;
+
+		uintptr_t wpM = (g_Offsets.CurrentBuild >= 2802) ? 0x10B8ULL : 0x10D8ULL;
+		uintptr_t weaponManager = Mem.Read<uintptr_t>((uintptr_t)local + wpM);
+		uintptr_t wepI = 0;
+		if (weaponManager)
+		{
+			uintptr_t unk = Mem.Read<uintptr_t>(weaponManager + 0x78);
+			if (unk)
+			{
+				uintptr_t pWeapon = Mem.Read<uintptr_t>(unk + 0x340);
+				if (pWeapon)
+					wepI = Mem.Read<uintptr_t>(pWeapon + 0x20);
+			}
+		}
+
+		D3DXVECTOR3 localPos = Mem.Read<D3DXVECTOR3>((uintptr_t)local + 0x90);
+		CPed* ped = Core::SDK::Game::GetClosestPed(
+			g_Config.SilentAim->MaxDistance,
+			g_Config.SilentAim->IgnoreNPCs,
+			g_Config.SilentAim->IgnoreDead,
+			g_Config.SilentAim->OnlyVisible,
+			true,
+			g_Config.SilentAim->ExcludeGod
+		);
+
+		if (g_Config.SilentAim->BoneGroup_Wheels && ped && ped->InVehicle())
+		{
+			D3DXVECTOR3 wheelPos = Core::SDK::Game::bestWheel(
+				g_Config.SilentAim->MaxDistance, g_Config.SilentAim->IgnoreUnoccupied);
+
+			if (wheelPos.x != 0.0f || wheelPos.y != 0.0f || wheelPos.z != 0.0f)
+			{
+				D3DXVECTOR3 wheelPosPred = wheelPos;
+
+				if (g_Config.SilentAim->Prediction && wepI)
+				{
+					D3DXVECTOR3 diff = wheelPos - localPos;
+					wheelPosPred = Core::SDK::Game::AplPredict(
+						(uintptr_t)ped, D3DXVec3Length(&diff), wheelPos, wepI);
+				}
+
+				D3DXVECTOR2 screen = Core::SDK::Game::WorldToScreen(wheelPos);
+				if (Core::SDK::Game::IsOnScreen(screen))
+				{
+					float dx = screen.x - g_Variables.g_vGameWindowCenter.x;
+					float dy = screen.y - g_Variables.g_vGameWindowCenter.y;
+					const float dist = Core::FovUtils::GetNormalizedDistanceSq(
+						dx, dy,
+						static_cast<float>(g_Config.SilentAim->FOVX),
+						static_cast<float>(g_Config.SilentAim->FOVY));
+
+					if (dist < bestDist && dist <= 1.0f)
+					{
+						bestDist = dist;
+						bestPos = wheelPosPred;
+						bestScreen = screen;
+						found = true;
+						targetPed = ped;
+					}
+				}
+			}
+		}
+
+		if (ped)
+		{
+			uintptr_t frag = Mem.Read<uintptr_t>((uintptr_t)ped + g_Offsets.m_FragInst);
+			uintptr_t v9 = frag ? Mem.Read<uintptr_t>(frag + 0x68) : 0;
+			uintptr_t skeleton = v9 ? Mem.Read<uintptr_t>(v9 + 0x178) : 0;
+
+			if (skeleton)
+			{
+				Core::SDK::Game::cSkeleton_t skel{};
+				skel.m_pSkeleton = skeleton;
+				skel.crSkeletonData.Ptr = Mem.Read<uintptr_t>(skel.m_pSkeleton);
+				skel.crSkeletonData.m_Used = Mem.Read<unsigned int>(skel.crSkeletonData.Ptr + 0x1A);
+				skel.crSkeletonData.m_NumBones = Mem.Read<unsigned int>(skel.crSkeletonData.Ptr + 0x5E);
+				skel.crSkeletonData.m_BoneIdTable_Slots = Mem.Read<unsigned short>(skel.crSkeletonData.Ptr + 0x18);
+
+				if (skel.crSkeletonData.m_BoneIdTable_Slots)
+				{
+					skel.crSkeletonData.m_BoneIdTable = Mem.Read<uintptr_t>(skel.crSkeletonData.Ptr + 0x10);
+					skel.Arg1 = Mem.Read<D3DXMATRIX>(Mem.Read<uintptr_t>(skel.m_pSkeleton + 0x8));
+					skel.Arg2 = Mem.Read<uintptr_t>(skel.m_pSkeleton + 0x18);
+
+					auto bones = GetSelectedBoneGroups(ped);
+					for (auto bone : bones)
+					{
+						D3DXVECTOR3 bonePos = Core::SDK::Game::GetBonePosComplex(ped, bone, skel);
+						D3DXVECTOR3 bonePosPred = bonePos;
+
+						if (g_Config.SilentAim->Prediction && wepI)
+						{
+							D3DXVECTOR3 diff = bonePos - localPos;
+							bonePosPred = Core::SDK::Game::AplPredict(
+								(uintptr_t)ped, D3DXVec3Length(&diff), bonePos, wepI);
+						}
+
+						D3DXVECTOR2 screen = Core::SDK::Game::WorldToScreen(bonePos);
+						if (!Core::SDK::Game::IsOnScreen(screen)) continue;
+
+						float dx = screen.x - g_Variables.g_vGameWindowCenter.x;
+						float dy = screen.y - g_Variables.g_vGameWindowCenter.y;
+						const float dist = Core::FovUtils::GetNormalizedDistanceSq(
+							dx, dy,
+							static_cast<float>(g_Config.SilentAim->FOVX),
+							static_cast<float>(g_Config.SilentAim->FOVY));
+
+						if (dist < bestDist && dist <= 1.0f)
+						{
+							bestDist = dist;
+							bestPos = bonePosPred;
+							bestScreen = screen;
+							found = true;
+							targetPed = ped;
+						}
+					}
+				}
+			}
+		}
+
+		if (!found)
+		{
+			ClearVisualTarget();
+			Core::Features::TargetHighlight::Clear(Core::Features::TargetHighlight::Source::SilentAim);
+
+			if (silentApplied)
+			{
+				RestoreSilent();
+				if (g_Config.SilentAim->SilentBypass)
+				{
+					SpoofCamera(false);
+					UnhookIsPlayerFreeAimingAtEntity();
+				}
+				silentApplied = false;
+			}
+
+			std::this_thread::sleep_for(idle_sleep);
+			continue;
+		}
+
+		bool shouldApply = true;
+		static std::uniform_int_distribution<> missRand(0, 99);
+
+		if (g_Config.SilentAim->MissChance > 0 && missRand(gen) < g_Config.SilentAim->MissChance)
+			shouldApply = false;
+
+		if (!shouldApply)
+		{
+			ClearVisualTarget();
+			Core::Features::TargetHighlight::Clear(Core::Features::TargetHighlight::Source::SilentAim);
+
+			if (silentApplied)
+			{
+				RestoreSilent();
+				silentApplied = false;
+			}
+
+			std::this_thread::sleep_for(active_sleep);
+			continue;
+		}
+
+		if (targetPed && g_Config.SilentAim->BypassPassive)
+		{
+			targetPed->SetConfigFlag(ePedConfigFlag::DisablePlayerLockon, false);
+			targetPed->SetConfigFlag(ePedConfigFlag::AllowPlayerLockOnIfFriendly, false);
+			targetPed->SetConfigFlag(ePedConfigFlag::TreatAsFriendlyForTargetingAndDamage, false);
+		}
+
+		SetVisualTarget(bestScreen);
+		Core::Features::TargetHighlight::Mark(Core::Features::TargetHighlight::Source::SilentAim, targetPed);
+
+		if (g_Config.SilentAim->SilentBypass)
+			SpoofCamera(true);
+
+		uintptr_t CamFollowPedCamera = Mem.Read<uintptr_t>(Core::SDK::Pointers::pCamGamePlayDirector + 0x2C0);
+		if (CamFollowPedCamera)
+		{
+			D3DXVECTOR3 CamPos = Mem.Read<D3DXVECTOR3>(CamFollowPedCamera + 0x60);
+			D3DXVECTOR3 rot = CalcRotation(CamPos, bestPos);
+
+			if (g_Config.SilentAim->SilentBypass)
+			{
+				setfinalcamrot(rot.x, 0.f, rot.z);
+				setgameplaycamrot(rot.x, 0.f, rot.z);
+			}
+		}
+
+		D3DXVECTOR3 jittered = bestPos;
+		jittered.x += std::uniform_real_distribution<float>(0.01f, 0.05f)(gen);
+		jittered.y += std::uniform_real_distribution<float>(0.01f, 0.05f)(gen);
+
+		ApplySilent(jittered, localPos);
+		silentApplied = true;
+
+		std::this_thread::sleep_for(active_sleep);
+	}
+
+	ClearVisualTarget();
+	Core::Features::TargetHighlight::Clear(Core::Features::TargetHighlight::Source::SilentAim);
+
+	if (silentApplied)
+		RestoreSilent();
+
+	SpoofCamera(false);
+	UnhookIsPlayerFreeAimingAtEntity();
+}
